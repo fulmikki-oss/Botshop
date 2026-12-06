@@ -25,10 +25,7 @@ from aiogram.types import (
 DEFAULT_TOKEN = "9129924565:AAEe4ay3NGhsCdijauzzFIBdF49KdqKiwHk"
 BOT_TOKEN = os.getenv("BOT_TOKEN", DEFAULT_TOKEN)
 
-# Числовые Telegram ID админов (можно оставить пустым или добавить свой ID)
 ADMIN_IDS: set[int] = set()
-
-# Username админов без @, в нижнем регистре
 ADMIN_USERNAMES: set[str] = {"gg24mk"}
 
 DEFAULT_REQUISITES = (
@@ -45,17 +42,13 @@ DB_PATH = str(DATA_DIR / "shop.db")
 
 class AdminStates(StatesGroup):
     add_category = State()
-    add_subcategory_pick_cat = State()
     add_subcategory_name = State()
-    add_product_pick_subcat = State()
     add_product_name = State()
     add_product_desc = State()
     add_product_stars = State()
     add_product_rub = State()
-    load_keys_pick_product = State()
     load_keys_text = State()
     set_requisites = State()
-    edit_price_pick_product = State()
     edit_price_stars = State()
     edit_price_rub = State()
 
@@ -145,7 +138,7 @@ def delete_menu_kb() -> InlineKeyboardMarkup:
 
 async def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute("PRAGMA foreign_keys = ON;")
         await db.executescript(
             """
@@ -211,14 +204,14 @@ async def init_db() -> None:
 
 
 async def get_requisites() -> str:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT value FROM settings WHERE key = 'requisites'")
         row = await cur.fetchone()
         return row[0] if row else DEFAULT_REQUISITES
 
 
 async def set_requisites(text: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('requisites', ?)",
             (text,),
@@ -227,7 +220,7 @@ async def set_requisites(text: str) -> None:
 
 
 async def get_available_key_count(product_id: int) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             "SELECT COUNT(*) FROM product_keys WHERE product_id = ? AND is_sold = 0",
             (product_id,),
@@ -237,7 +230,7 @@ async def get_available_key_count(product_id: int) -> int:
 
 
 async def pop_product_key(product_id: int) -> Optional[str]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
             "SELECT id, key_value FROM product_keys WHERE product_id = ? AND is_sold = 0 ORDER BY id ASC LIMIT 1",
@@ -253,8 +246,84 @@ async def pop_product_key(product_id: int) -> Optional[str]:
         return key_value
 
 
+async def delete_category_tree(cid: int) -> Optional[str]:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        await db.execute("PRAGMA foreign_keys = OFF;")
+        cat_row = await (
+            await db.execute("SELECT name FROM categories WHERE id = ?", (cid,))
+        ).fetchone()
+        if not cat_row:
+            return None
+        pids = [
+            r[0]
+            for r in await (
+                await db.execute(
+                    """
+                    SELECT p.id FROM products p
+                    JOIN subcategories s ON s.id = p.subcategory_id
+                    WHERE s.category_id = ?
+                    """,
+                    (cid,),
+                )
+            ).fetchall()
+        ]
+        for pid in pids:
+            await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
+            await db.execute("DELETE FROM products WHERE id = ?", (pid,))
+        await db.execute("DELETE FROM subcategories WHERE category_id = ?", (cid,))
+        await db.execute("DELETE FROM categories WHERE id = ?", (cid,))
+        await db.commit()
+        return cat_row[0]
+
+
+async def delete_subcategory_tree(sid: int) -> Optional[str]:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        await db.execute("PRAGMA foreign_keys = OFF;")
+        sub_row = await (
+            await db.execute("SELECT name FROM subcategories WHERE id = ?", (sid,))
+        ).fetchone()
+        if not sub_row:
+            return None
+        pids = [
+            r[0]
+            for r in await (
+                await db.execute("SELECT id FROM products WHERE subcategory_id = ?", (sid,))
+            ).fetchall()
+        ]
+        for pid in pids:
+            await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
+            await db.execute("DELETE FROM products WHERE id = ?", (pid,))
+        await db.execute("DELETE FROM subcategories WHERE id = ?", (sid,))
+        await db.commit()
+        return sub_row[0]
+
+
+async def delete_product_tree(pid: int) -> Optional[str]:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        await db.execute("PRAGMA foreign_keys = OFF;")
+        prod_row = await (
+            await db.execute("SELECT name FROM products WHERE id = ?", (pid,))
+        ).fetchone()
+        if not prod_row:
+            return None
+        await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
+        await db.execute("DELETE FROM products WHERE id = ?", (pid,))
+        await db.commit()
+        return prod_row[0]
+
+
+async def build_cats_delete_markup() -> Optional[InlineKeyboardMarkup]:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        cats = await (await db.execute("SELECT id, name FROM categories ORDER BY id ASC")).fetchall()
+    if not cats:
+        return None
+    rows = [[InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"del_cat:{cid}")] for cid, name in cats]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_delete_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def build_subcats_delete_markup() -> Optional[InlineKeyboardMarkup]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         subs = await (
             await db.execute(
                 """
@@ -275,6 +344,16 @@ async def build_subcats_delete_markup() -> Optional[InlineKeyboardMarkup]:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def build_prods_delete_markup() -> Optional[InlineKeyboardMarkup]:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        prods = await (await db.execute("SELECT id, name FROM products ORDER BY id ASC")).fetchall()
+    if not prods:
+        return None
+    rows = [[InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"del_prod:{pid}")] for pid, name in prods]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_delete_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 router = Router()
 
 # ================= КОМАНДЫ И ГЛАВНОЕ МЕНЮ =================
@@ -288,7 +367,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         f"👋 Привет, <b>{name}</b>!\n\n"
         "Добро пожаловать в цифровой магазин.\n"
         "• Оплата через <b>Telegram Stars</b>\n"
-        "• Полуавтоматическая оплата по реквизитам с проверкой скриншота\n"
+        "• Оплата по реквизитам с проверкой скриншота\n"
         "• Моментальная выдача ключа после подтверждения"
     )
     await message.answer(
@@ -301,11 +380,11 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 @router.message(Command("admin"))
 @router.message(F.text == "⚙️ Админ-панель")
 async def open_admin_panel(message: Message, state: FSMContext) -> None:
+    await state.clear()
     user = message.from_user
     if not user or not is_admin(user.id, user.username):
         await message.answer("⛔ Эта команда доступна только администратору.")
         return
-    await state.clear()
     await message.answer(
         "<b>⚙️ Админ-панель магазина</b>\nВыбери действие:",
         reply_markup=admin_panel_kb(),
@@ -315,9 +394,10 @@ async def open_admin_panel(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_back")
 async def adm_back_to_panel(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
     await callback.message.edit_text(
         "<b>⚙️ Админ-панель магазина</b>\nВыбери действие:",
         reply_markup=admin_panel_kb(),
@@ -327,7 +407,8 @@ async def adm_back_to_panel(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.message(F.text == "ℹ️ Как купить")
-async def how_to_buy(message: Message) -> None:
+async def how_to_buy(message: Message, state: FSMContext) -> None:
+    await state.clear()
     text = (
         "<b>Как оформить заказ:</b>\n"
         "1. Открой <b>Каталог</b>, выбери категорию, подкатегорию и товар.\n"
@@ -340,7 +421,8 @@ async def how_to_buy(message: Message) -> None:
 
 
 @router.message(F.text == "🆘 Поддержка")
-async def support(message: Message) -> None:
+async def support(message: Message, state: FSMContext) -> None:
+    await state.clear()
     admins_list = [f"@{u}" for u in sorted(ADMIN_USERNAMES)] + [
         f"<code>{aid}</code>" for aid in sorted(ADMIN_IDS)
     ]
@@ -352,8 +434,9 @@ async def support(message: Message) -> None:
 
 
 @router.message(F.text == "📦 Мои покупки")
-async def my_purchases(message: Message) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+async def my_purchases(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             """
             SELECT o.id, p.name, o.status, o.issued_key, o.amount_label
@@ -385,8 +468,9 @@ async def my_purchases(message: Message) -> None:
 
 # ================= КАТАЛОГ ДЛЯ ПОКУПАТЕЛЯ =================
 @router.message(F.text == "🛍 Каталог")
-async def show_categories(message: Message) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+async def show_categories(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name FROM categories ORDER BY id ASC")
         cats = await cur.fetchall()
 
@@ -406,7 +490,7 @@ async def show_categories(message: Message) -> None:
 @router.callback_query(F.data.startswith("cat:"))
 async def show_subcategories(callback: CallbackQuery) -> None:
     cat_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur_cat = await db.execute("SELECT name FROM categories WHERE id = ?", (cat_id,))
         cat_row = await cur_cat.fetchone()
         cur_sub = await db.execute(
@@ -439,7 +523,7 @@ async def show_subcategories(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "back_cats")
 async def back_to_cats(callback: CallbackQuery) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name FROM categories ORDER BY id ASC")
         cats = await cur.fetchall()
 
@@ -456,7 +540,7 @@ async def back_to_cats(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("subcat:"))
 async def show_products(callback: CallbackQuery) -> None:
     sub_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur_sub = await db.execute(
             "SELECT category_id, name FROM subcategories WHERE id = ?", (sub_id,)
         )
@@ -506,7 +590,7 @@ async def show_products(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("prod:"))
 async def product_card(callback: CallbackQuery) -> None:
     prod_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             "SELECT id, subcategory_id, name, description, price_stars, price_rub, is_active FROM products WHERE id = ?",
             (prod_id,),
@@ -573,7 +657,7 @@ async def send_stars_invoice(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Ключи закончились!", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             "SELECT name, description, price_stars FROM products WHERE id = ? AND is_active = 1",
             (prod_id,),
@@ -619,7 +703,7 @@ async def on_successful_stars_payment(message: Message) -> None:
     prod_id = int(sp.invoice_payload.split(":")[1])
     key_val = await pop_product_key(prod_id)
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT name FROM products WHERE id = ?", (prod_id,))
         prod_row = await cur.fetchone()
         prod_name = prod_row[0] if prod_row else f"Товар #{prod_id}"
@@ -665,7 +749,7 @@ async def start_requisites_payment(callback: CallbackQuery, state: FSMContext) -
         await callback.answer("Товара нет в наличии", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             "SELECT name, price_rub FROM products WHERE id = ? AND is_active = 1", (prod_id,)
         )
@@ -678,7 +762,7 @@ async def start_requisites_payment(callback: CallbackQuery, state: FSMContext) -
     prod_name, price_rub = row
     req_text = await get_requisites()
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         c_ord = await db.execute(
             """
             INSERT INTO orders (user_id, username, product_id, pay_method, amount_label, status)
@@ -784,7 +868,7 @@ async def admin_confirm_order(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     order_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             """
             SELECT o.user_id, o.product_id, o.status, p.name
@@ -810,7 +894,7 @@ async def admin_confirm_order(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("В базе нет свободных ключей для этого товара! Сначала загрузи ключи.", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute(
             "UPDATE orders SET status = 'paid', issued_key = ? WHERE id = ?",
             (key_val, order_id),
@@ -843,7 +927,7 @@ async def admin_reject_order(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     order_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             "SELECT user_id, status FROM orders WHERE id = ?", (order_id,)
         )
@@ -858,7 +942,7 @@ async def admin_reject_order(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer(f"Заказ уже обработан ({status})", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute("UPDATE orders SET status = 'rejected' WHERE id = ?", (order_id,))
         await db.commit()
 
@@ -879,12 +963,13 @@ async def admin_reject_order(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer("Заказ отклонён")
 
 
-# ================= АДМИН-ПАНЕЛЬ =================
+# ================= АДМИН-ПАНЕЛЬ: ДОБАВЛЕНИЕ И НАСТРОЙКИ =================
 @router.callback_query(F.data == "adm_req")
 async def adm_set_req_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
     current = await get_requisites()
     await state.set_state(AdminStates.set_requisites)
     await callback.message.answer(
@@ -896,16 +981,17 @@ async def adm_set_req_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(AdminStates.set_requisites)
 async def adm_set_req_save(message: Message, state: FSMContext) -> None:
-    await set_requisites(message.text.strip())
+    await set_requisites((message.text or "").strip())
     await state.clear()
     await message.answer("✅ Реквизиты обновлены!", reply_markup=admin_panel_kb())
 
 
 @router.callback_query(F.data == "adm_add_cat")
 async def adm_add_cat_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
     await state.set_state(AdminStates.add_category)
     await callback.message.answer("Введи название новой категории (или /cancel):")
     await callback.answer()
@@ -913,9 +999,12 @@ async def adm_add_cat_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(AdminStates.add_category)
 async def adm_add_cat_save(message: Message, state: FSMContext) -> None:
-    name = message.text.strip()
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Название не может быть пустым. Введи название категории:")
+        return
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with aiosqlite.connect(DB_PATH, timeout=15) as db:
             await db.execute("INSERT INTO categories (name) VALUES (?)", (name,))
             await db.commit()
         await state.clear()
@@ -926,10 +1015,11 @@ async def adm_add_cat_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_add_subcat")
 async def adm_add_subcat_pick_cat(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name FROM categories ORDER BY id ASC")
         cats = await cur.fetchall()
     if not cats:
@@ -937,17 +1027,17 @@ async def adm_add_subcat_pick_cat(callback: CallbackQuery, state: FSMContext) ->
         return
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=name, callback_data=f"pickcat:{cid}")]
+            [InlineKeyboardButton(text=name, callback_data=f"addsub_cat:{cid}")]
             for cid, name in cats
         ]
     )
-    await state.set_state(AdminStates.add_subcategory_pick_cat)
     await callback.message.answer("Выбери категорию для подкатегории:", reply_markup=kb)
     await callback.answer()
 
 
-@router.callback_query(AdminStates.add_subcategory_pick_cat, F.data.startswith("pickcat:"))
+@router.callback_query(F.data.startswith("addsub_cat:"))
 async def adm_add_subcat_name_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     cat_id = int(callback.data.split(":")[1])
     await state.update_data(cat_id=cat_id)
     await state.set_state(AdminStates.add_subcategory_name)
@@ -957,9 +1047,12 @@ async def adm_add_subcat_name_prompt(callback: CallbackQuery, state: FSMContext)
 
 @router.message(AdminStates.add_subcategory_name)
 async def adm_add_subcat_save(message: Message, state: FSMContext) -> None:
+    sub_name = (message.text or "").strip()
+    if not sub_name:
+        await message.answer("Название не может быть пустым. Введи название подкатегории:")
+        return
     data = await state.get_data()
-    sub_name = message.text.strip()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute(
             "INSERT INTO subcategories (category_id, name) VALUES (?, ?)",
             (data["cat_id"], sub_name),
@@ -971,10 +1064,11 @@ async def adm_add_subcat_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_add_prod")
 async def adm_add_prod_pick_subcat(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             """
             SELECT s.id, c.name, s.name
@@ -989,17 +1083,17 @@ async def adm_add_prod_pick_subcat(callback: CallbackQuery, state: FSMContext) -
         return
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"{cname} → {sname}", callback_data=f"picksub:{sid}")]
+            [InlineKeyboardButton(text=f"{cname} → {sname}", callback_data=f"addprod_sub:{sid}")]
             for sid, cname, sname in subs
         ]
     )
-    await state.set_state(AdminStates.add_product_pick_subcat)
     await callback.message.answer("Выбери подкатегорию для нового товара:", reply_markup=kb)
     await callback.answer()
 
 
-@router.callback_query(AdminStates.add_product_pick_subcat, F.data.startswith("picksub:"))
+@router.callback_query(F.data.startswith("addprod_sub:"))
 async def adm_add_prod_name(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     sub_id = int(callback.data.split(":")[1])
     await state.update_data(sub_id=sub_id)
     await state.set_state(AdminStates.add_product_name)
@@ -1009,14 +1103,19 @@ async def adm_add_prod_name(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(AdminStates.add_product_name)
 async def adm_add_prod_desc(message: Message, state: FSMContext) -> None:
-    await state.update_data(prod_name=message.text.strip())
+    prod_name = (message.text or "").strip()
+    if not prod_name:
+        await message.answer("Название не может быть пустым. Введи название товара:")
+        return
+    await state.update_data(prod_name=prod_name)
     await state.set_state(AdminStates.add_product_desc)
     await message.answer("Введи описание товара (или отправь <code>-</code> чтобы оставить пустым):", parse_mode="HTML")
 
 
 @router.message(AdminStates.add_product_desc)
 async def adm_add_prod_stars(message: Message, state: FSMContext) -> None:
-    desc = "" if message.text.strip() == "-" else message.text.strip()
+    raw = (message.text or "").strip()
+    desc = "" if raw == "-" else raw
     await state.update_data(prod_desc=desc)
     await state.set_state(AdminStates.add_product_stars)
     await message.answer("Введи цену в <b>Telegram Stars</b> (целое число, <code>0</code> если оплата Stars не нужна):", parse_mode="HTML")
@@ -1024,21 +1123,23 @@ async def adm_add_prod_stars(message: Message, state: FSMContext) -> None:
 
 @router.message(AdminStates.add_product_stars)
 async def adm_add_prod_rub(message: Message, state: FSMContext) -> None:
-    if not message.text.strip().isdigit():
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
         await message.answer("Введи целое число (например: <code>50</code> или <code>0</code>).", parse_mode="HTML")
         return
-    await state.update_data(price_stars=int(message.text.strip()))
+    await state.update_data(price_stars=int(raw))
     await state.set_state(AdminStates.add_product_rub)
     await message.answer("Введи цену в <b>рублях</b> для оплаты по реквизитам (целое число, <code>0</code> если не нужно):", parse_mode="HTML")
 
 
 @router.message(AdminStates.add_product_rub)
 async def adm_add_prod_save(message: Message, state: FSMContext) -> None:
-    if not message.text.strip().isdigit():
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
         await message.answer("Введи целое число (например: <code>199</code> или <code>0</code>).", parse_mode="HTML")
         return
 
-    price_rub = int(message.text.strip())
+    price_rub = int(raw)
     data = await state.get_data()
     price_stars = data["price_stars"]
 
@@ -1046,7 +1147,7 @@ async def adm_add_prod_save(message: Message, state: FSMContext) -> None:
         await message.answer("Укажи хотя бы одну цену больше 0 (в Stars или в рублях):")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute(
             """
             INSERT INTO products (subcategory_id, name, description, price_stars, price_rub, is_active)
@@ -1067,10 +1168,11 @@ async def adm_add_prod_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_load_keys")
 async def adm_load_keys_pick_prod(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name FROM products ORDER BY id ASC")
         prods = await cur.fetchall()
     if not prods:
@@ -1080,9 +1182,8 @@ async def adm_load_keys_pick_prod(callback: CallbackQuery, state: FSMContext) ->
     buttons = []
     for pid, pname in prods:
         cnt = await get_available_key_count(pid)
-        buttons.append([InlineKeyboardButton(text=f"{pname} (ост: {cnt})", callback_data=f"keyprod:{pid}")])
+        buttons.append([InlineKeyboardButton(text=f"{pname} (ост: {cnt})", callback_data=f"loadkeys_prod:{pid}")])
 
-    await state.set_state(AdminStates.load_keys_pick_product)
     await callback.message.answer(
         "Выбери товар, для которого загружаешь ключи:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
@@ -1090,8 +1191,9 @@ async def adm_load_keys_pick_prod(callback: CallbackQuery, state: FSMContext) ->
     await callback.answer()
 
 
-@router.callback_query(AdminStates.load_keys_pick_product, F.data.startswith("keyprod:"))
+@router.callback_query(F.data.startswith("loadkeys_prod:"))
 async def adm_load_keys_text_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     prod_id = int(callback.data.split(":")[1])
     await state.update_data(key_prod_id=prod_id)
     await state.set_state(AdminStates.load_keys_text)
@@ -1113,7 +1215,7 @@ async def adm_load_keys_save(message: Message, state: FSMContext) -> None:
         await message.answer("Не найдено ни одной непустой строки. Введи ключи (каждый с новой строки):")
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.executemany(
             "INSERT INTO product_keys (product_id, key_value, is_sold) VALUES (?, ?, 0)",
             [(prod_id, k) for k in lines],
@@ -1132,10 +1234,11 @@ async def adm_load_keys_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_edit_price")
 async def adm_edit_price_pick(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name, price_stars, price_rub FROM products ORDER BY id ASC")
         prods = await cur.fetchall()
     if not prods:
@@ -1143,17 +1246,17 @@ async def adm_edit_price_pick(callback: CallbackQuery, state: FSMContext) -> Non
         return
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"{name} (⭐{st} / ₽{rb})", callback_data=f"eprice:{pid}")]
+            [InlineKeyboardButton(text=f"{name} (⭐{st} / ₽{rb})", callback_data=f"editprice_prod:{pid}")]
             for pid, name, st, rb in prods
         ]
     )
-    await state.set_state(AdminStates.edit_price_pick_product)
     await callback.message.answer("Выбери товар для изменения цены:", reply_markup=kb)
     await callback.answer()
 
 
-@router.callback_query(AdminStates.edit_price_pick_product, F.data.startswith("eprice:"))
+@router.callback_query(F.data.startswith("editprice_prod:"))
 async def adm_edit_price_stars(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     prod_id = int(callback.data.split(":")[1])
     await state.update_data(edit_prod_id=prod_id)
     await state.set_state(AdminStates.edit_price_stars)
@@ -1163,26 +1266,28 @@ async def adm_edit_price_stars(callback: CallbackQuery, state: FSMContext) -> No
 
 @router.message(AdminStates.edit_price_stars)
 async def adm_edit_price_rub(message: Message, state: FSMContext) -> None:
-    if not message.text.strip().isdigit():
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
         await message.answer("Введи целое число:")
         return
-    await state.update_data(new_stars=int(message.text.strip()))
+    await state.update_data(new_stars=int(raw))
     await state.set_state(AdminStates.edit_price_rub)
     await message.answer("Введи новую цену в <b>рублях</b> (целое число, <code>0</code> — отключить):", parse_mode="HTML")
 
 
 @router.message(AdminStates.edit_price_rub)
 async def adm_edit_price_save(message: Message, state: FSMContext) -> None:
-    if not message.text.strip().isdigit():
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
         await message.answer("Введи целое число:")
         return
-    new_rub = int(message.text.strip())
+    new_rub = int(raw)
     data = await state.get_data()
     new_stars = data["new_stars"]
     if new_stars <= 0 and new_rub <= 0:
         await message.answer("Хотя бы одна цена должна быть больше 0:")
         return
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         await db.execute(
             "UPDATE products SET price_stars = ?, price_rub = ? WHERE id = ?",
             (new_stars, new_rub, data["edit_prod_id"]),
@@ -1194,10 +1299,11 @@ async def adm_edit_price_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_toggle_prod")
 async def adm_toggle_prod_list(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT id, name, is_active FROM products ORDER BY id ASC")
         prods = await cur.fetchall()
     if not prods:
@@ -1221,9 +1327,10 @@ async def adm_toggle_prod_list(callback: CallbackQuery, state: FSMContext) -> No
 @router.callback_query(F.data.startswith("tprod:"))
 async def adm_toggle_prod_do(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
         return
     prod_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute("SELECT name, is_active FROM products WHERE id = ?", (prod_id,))
         row = await cur.fetchone()
         if not row:
@@ -1238,10 +1345,11 @@ async def adm_toggle_prod_do(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "adm_orders")
 async def adm_orders_list(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             """
             SELECT o.id, o.user_id, o.username, p.name, o.amount_label, o.status, o.issued_key
@@ -1269,10 +1377,11 @@ async def adm_orders_list(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "adm_stock")
 async def adm_show_stock(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         cur = await db.execute(
             """
             SELECT p.id, c.name, s.name, p.name, p.price_stars, p.price_rub, p.is_active
@@ -1299,12 +1408,13 @@ async def adm_show_stock(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-# ================= УДАЛЕНИЕ =================
+# ================= АДМИН-ПАНЕЛЬ: УДАЛЕНИЕ =================
 @router.callback_query(F.data == "adm_delete_menu")
 async def adm_delete_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
     await callback.message.edit_text(
         "<b>🗑 Меню удаления</b>\nВыбери, что нужно удалить:",
         reply_markup=delete_menu_kb(),
@@ -1315,59 +1425,56 @@ async def adm_delete_menu(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "del_pick_cat")
 async def del_pick_cat(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
-        cats = await (await db.execute("SELECT id, name FROM categories ORDER BY id ASC")).fetchall()
-    if not cats:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    kb = await build_cats_delete_markup()
+    if not kb:
         await callback.answer("Категорий нет", show_alert=True)
         return
-    rows = [[InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"del_cat:{cid}")] for cid, name in cats]
-    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_delete_menu")])
     await callback.message.edit_text(
         "Выбери категорию для удаления (удалятся подкатегории, товары и ключи внутри):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        reply_markup=kb,
     )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("del_cat:"))
 async def del_cat_do(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    cid = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA foreign_keys = ON;")
-        pids = [
-            r[0]
-            for r in await (
-                await db.execute(
-                    """
-                    SELECT p.id FROM products p
-                    JOIN subcategories s ON s.id = p.subcategory_id
-                    WHERE s.category_id = ?
-                    """,
-                    (cid,),
-                )
-            ).fetchall()
-        ]
-        for pid in pids:
-            await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
-            await db.execute("DELETE FROM products WHERE id = ?", (pid,))
-        await db.execute("DELETE FROM subcategories WHERE category_id = ?", (cid,))
-        await db.execute("DELETE FROM categories WHERE id = ?", (cid,))
-        await db.commit()
-    await callback.answer("Категория удалена", show_alert=True)
-    await callback.message.answer("✅ Категория удалена.", reply_markup=admin_panel_kb())
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    try:
+        cid = int(callback.data.split(":", 1)[1])
+        cat_name = await delete_category_tree(cid)
+        if cat_name is None:
+            await callback.answer("Категория уже удалена или не найдена", show_alert=True)
+        else:
+            await callback.answer(f"Категория «{cat_name}» удалена", show_alert=True)
+        updated_kb = await build_cats_delete_markup()
+        if updated_kb:
+            await callback.message.edit_text(
+                "Выбери категорию для удаления (удалятся подкатегории, товары и ключи внутри):",
+                reply_markup=updated_kb,
+            )
+        else:
+            await callback.message.edit_text(
+                "<b>🗑 Меню удаления</b>\nКатегорий больше нет. Выбери, что нужно удалить:",
+                reply_markup=delete_menu_kb(),
+                parse_mode="HTML",
+            )
+    except Exception as exc:
+        await callback.answer(f"Ошибка удаления: {exc}", show_alert=True)
 
 
 @router.callback_query(F.data == "del_pick_subcat")
 async def del_pick_subcat(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
     kb = await build_subcats_delete_markup()
     if not kb:
         await callback.answer("Подкатегорий нет", show_alert=True)
@@ -1381,87 +1488,86 @@ async def del_pick_subcat(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("del_subcat:"))
 async def del_subcat_do(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    sid = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA foreign_keys = ON;")
-        sub_row = await (await db.execute("SELECT name FROM subcategories WHERE id = ?", (sid,))).fetchone()
-        pids = [r[0] for r in await (await db.execute("SELECT id FROM products WHERE subcategory_id = ?", (sid,))).fetchall()]
-        for pid in pids:
-            await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
-            await db.execute("DELETE FROM products WHERE id = ?", (pid,))
-        cur = await db.execute("DELETE FROM subcategories WHERE id = ?", (sid,))
-        await db.commit()
-
-    if cur.rowcount == 0:
-        await callback.answer("Подкатегория уже удалена или не найдена", show_alert=True)
-    else:
-        sub_name = sub_row[0] if sub_row else f"#{sid}"
-        await callback.answer(f"Подкатегория «{sub_name}» удалена", show_alert=True)
-        await callback.message.answer(f"✅ Подкатегория <b>{sub_name}</b> удалена.", reply_markup=admin_panel_kb(), parse_mode="HTML")
-
-    updated_kb = await build_subcats_delete_markup()
-    if updated_kb:
-        try:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    try:
+        sid = int(callback.data.split(":", 1)[1])
+        sub_name = await delete_subcategory_tree(sid)
+        if sub_name is None:
+            await callback.answer("Подкатегория уже удалена или не найдена", show_alert=True)
+        else:
+            await callback.answer(f"Подкатегория «{sub_name}» удалена", show_alert=True)
+        updated_kb = await build_subcats_delete_markup()
+        if updated_kb:
             await callback.message.edit_text(
                 "Выбери подкатегорию для удаления (удалятся её товары и ключи):",
                 reply_markup=updated_kb,
             )
-        except Exception:
-            pass
-    else:
-        try:
+        else:
             await callback.message.edit_text(
                 "<b>🗑 Меню удаления</b>\nПодкатегорий больше нет. Выбери, что нужно удалить:",
                 reply_markup=delete_menu_kb(),
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
+    except Exception as exc:
+        await callback.answer(f"Ошибка удаления: {exc}", show_alert=True)
 
 
 @router.callback_query(F.data == "del_pick_prod")
 async def del_pick_prod(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
-        prods = await (await db.execute("SELECT id, name FROM products ORDER BY id ASC")).fetchall()
-    if not prods:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    kb = await build_prods_delete_markup()
+    if not kb:
         await callback.answer("Товаров нет", show_alert=True)
         return
-    rows = [[InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"del_prod:{pid}")] for pid, name in prods]
-    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_delete_menu")])
     await callback.message.edit_text(
         "Выбери товар для удаления (удалятся и его ключи):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        reply_markup=kb,
     )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("del_prod:"))
 async def del_prod_do(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    pid = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA foreign_keys = ON;")
-        await db.execute("DELETE FROM product_keys WHERE product_id = ?", (pid,))
-        await db.execute("DELETE FROM products WHERE id = ?", (pid,))
-        await db.commit()
-    await callback.answer("Товар удалён", show_alert=True)
-    await callback.message.answer("✅ Товар удалён.", reply_markup=admin_panel_kb())
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    try:
+        pid = int(callback.data.split(":", 1)[1])
+        prod_name = await delete_product_tree(pid)
+        if prod_name is None:
+            await callback.answer("Товар уже удалён или не найден", show_alert=True)
+        else:
+            await callback.answer(f"Товар «{prod_name}» удалён", show_alert=True)
+        updated_kb = await build_prods_delete_markup()
+        if updated_kb:
+            await callback.message.edit_text(
+                "Выбери товар для удаления (удалятся и его ключи):",
+                reply_markup=updated_kb,
+            )
+        else:
+            await callback.message.edit_text(
+                "<b>🗑 Меню удаления</b>\nТоваров больше нет. Выбери, что нужно удалить:",
+                reply_markup=delete_menu_kb(),
+                parse_mode="HTML",
+            )
+    except Exception as exc:
+        await callback.answer(f"Ошибка удаления: {exc}", show_alert=True)
 
 
 @router.callback_query(F.data == "del_pick_keys")
 async def del_pick_keys(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         prods = await (await db.execute("SELECT id, name FROM products ORDER BY id ASC")).fetchall()
     if not prods:
         await callback.answer("Товаров нет", show_alert=True)
@@ -1480,15 +1586,19 @@ async def del_pick_keys(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("del_keys:"))
 async def del_keys_do(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id, callback.from_user.username):
-        return
     await state.clear()
-    pid = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("DELETE FROM product_keys WHERE product_id = ? AND is_sold = 0", (pid,))
-        await db.commit()
-    await callback.answer(f"Удалено ключей: {cur.rowcount}", show_alert=True)
-    await callback.message.answer(f"✅ Удалено свободных ключей: <b>{cur.rowcount}</b>", reply_markup=admin_panel_kb(), parse_mode="HTML")
+    if not is_admin(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    try:
+        pid = int(callback.data.split(":", 1)[1])
+        async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+            cur = await db.execute("DELETE FROM product_keys WHERE product_id = ? AND is_sold = 0", (pid,))
+            await db.commit()
+        await callback.answer(f"Удалено ключей: {cur.rowcount}", show_alert=True)
+        await callback.message.answer(f"✅ Удалено свободных ключей: <b>{cur.rowcount}</b>", reply_markup=admin_panel_kb(), parse_mode="HTML")
+    except Exception as exc:
+        await callback.answer(f"Ошибка удаления: {exc}", show_alert=True)
 
 
 async def main() -> None:
@@ -1497,6 +1607,7 @@ async def main() -> None:
 
     await init_db()
     bot = Bot(token=BOT_TOKEN)
+    await bot.delete_webhook(drop_pending_updates=False)
     dp = Dispatcher()
     dp.update.middleware(AdminSyncMiddleware())
     dp.include_router(router)
