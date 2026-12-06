@@ -182,6 +182,7 @@ async def send_admin_panel(target: Message | CallbackQuery) -> None:
             [InlineKeyboardButton(text="➕ Добавить категорию", callback_data="adm:add_cat")],
             [InlineKeyboardButton(text="➕ Добавить товар", callback_data="adm:add_prod")],
             [InlineKeyboardButton(text="🔑 Загрузить ключи", callback_data="adm:add_keys")],
+            [InlineKeyboardButton(text="🗑 Удалить", callback_data="adm:delete_menu")],
             [InlineKeyboardButton(text="📋 Остатки и каталог", callback_data="adm:stock")],
         ]
     )
@@ -679,6 +680,141 @@ async def on_save_keys(message: Message, state: FSMContext) -> None:
         await db.commit()
     await message.answer(f"Добавлено ключей: {len(keys)} (товар ID {pid}).")
     await state.clear()
+
+
+@router.callback_query(F.data == "adm:delete_menu")
+async def on_adm_delete_menu(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Удалить категорию", callback_data="adm:del_cat_list")],
+            [InlineKeyboardButton(text="🗑 Удалить товар", callback_data="adm:del_prod_list")],
+            [InlineKeyboardButton(text="🗑 Удалить свободные ключи товара", callback_data="adm:del_keys_list")],
+        ]
+    )
+    await callback.message.answer("Что нужно удалить?", reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:del_cat_list")
+async def on_adm_del_cat_list(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT id, name FROM categories ORDER BY id") as cur:
+            cats = await cur.fetchall()
+    if not cats:
+        await callback.message.answer("Категорий нет.")
+        await callback.answer()
+        return
+    buttons = [
+        [InlineKeyboardButton(text=f"🗑 {name}", callback_data=f"adm:del_cat:{cid}")]
+        for cid, name in cats
+    ]
+    await callback.message.answer(
+        "Выберите категорию для удаления (удалятся и товары этой категории):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_cat:"))
+async def on_adm_del_cat(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    cid = int(callback.data.split(":")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT id FROM products WHERE category_id = ?", (cid,)) as cur:
+            prod_ids = [r[0] for r in await cur.fetchall()]
+        for pid in prod_ids:
+            await db.execute("DELETE FROM keys_stock WHERE product_id = ?", (pid,))
+        await db.execute("DELETE FROM products WHERE category_id = ?", (cid,))
+        await db.execute("DELETE FROM categories WHERE id = ?", (cid,))
+        await db.commit()
+    await callback.message.answer("Категория удалена.")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:del_prod_list")
+async def on_adm_del_prod_list(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT id, title FROM products ORDER BY id") as cur:
+            prods = await cur.fetchall()
+    if not prods:
+        await callback.message.answer("Товаров нет.")
+        await callback.answer()
+        return
+    buttons = [
+        [InlineKeyboardButton(text=f"🗑 {title}", callback_data=f"adm:del_prod:{pid}")]
+        for pid, title in prods
+    ]
+    await callback.message.answer(
+        "Выберите товар для удаления (удалятся и его ключи):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_prod:"))
+async def on_adm_del_prod(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    pid = int(callback.data.split(":")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM keys_stock WHERE product_id = ?", (pid,))
+        await db.execute("DELETE FROM products WHERE id = ?", (pid,))
+        await db.commit()
+    await callback.message.answer("Товар удалён.")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:del_keys_list")
+async def on_adm_del_keys_list(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT p.id, p.title, COUNT(k.id)
+            FROM products p
+            LEFT JOIN keys_stock k ON k.product_id = p.id AND k.is_sold = 0
+            GROUP BY p.id, p.title
+            ORDER BY p.id
+            """
+        ) as cur:
+            prods = await cur.fetchall()
+    if not prods:
+        await callback.message.answer("Товаров нет.")
+        await callback.answer()
+        return
+    buttons = [
+        [InlineKeyboardButton(text=f"🗑 {title} (свободно: {cnt})", callback_data=f"adm:del_keys:{pid}")]
+        for pid, title, cnt in prods
+    ]
+    await callback.message.answer(
+        "Выберите товар, у которого нужно удалить все свободные ключи:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del_keys:"))
+async def on_adm_del_keys(callback: CallbackQuery) -> None:
+    if not is_admin_user(callback.from_user):
+        return
+    pid = int(callback.data.split(":")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM keys_stock WHERE product_id = ? AND is_sold = 0",
+            (pid,),
+        )
+        await db.commit()
+        deleted = cur.rowcount
+    await callback.message.answer(f"Удалено свободных ключей: {deleted}.")
+    await callback.answer()
 
 
 @router.callback_query(F.data == "adm:stock")
